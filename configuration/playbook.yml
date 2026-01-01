@@ -1,0 +1,385 @@
+---
+- name: Configure Secure Docker Host
+  hosts: docker_hosts
+  become: true
+  vars:
+    docker_tls_dir: "/etc/docker/tls"
+    client_cert_dir: "/home/ubuntu/client_certs"
+    
+  tasks:
+    - name: Update apt cache and install prerequisites
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - software-properties-common
+          - gnupg
+        state: present
+        update_cache: yes
+      register: result
+      until: result is succeeded
+      retries: 20
+      delay: 10
+      
+
+    - name: Add Docker GPG key
+      apt_key:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        state: present
+
+    - name: Add Docker repository
+      apt_repository:
+        repo: deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable
+        state: present
+
+    - name: Create systemd-resolved config directory
+      file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        mode: '0755'
+
+    - name: Configure systemd-resolved for Consul
+      copy:
+        dest: /etc/systemd/resolved.conf.d/consul.conf
+        content: |
+          [Resolve]
+          DNS=127.0.0.1:8600
+          DNSSEC=false
+          Domains=~consul
+          DNSStubListener=yes
+          DNSStubListenerExtra=172.17.0.1
+      notify: Restart systemd-resolved
+
+    - name: Install Docker Engine
+      apt:
+        name: 
+          - docker-ce
+          - docker-ce-cli
+          - docker-buildx-plugin 
+          - docker-compose-plugin
+        state: present
+
+    - name: Ensure Docker is running
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Create TLS directory
+      file:
+        path: "{{ docker_tls_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Generate CA Private Key
+      shell: openssl genrsa -out {{ docker_tls_dir }}/ca-key.pem 4096
+      args:
+        creates: "{{ docker_tls_dir }}/ca-key.pem"
+
+    - name: Generate CA Certificate
+      shell: openssl req -new -x509 -days 365 -key {{ docker_tls_dir }}/ca-key.pem -sha256 -out {{ docker_tls_dir }}/ca.pem -subj "/CN={{ ansible_host }}"
+      args:
+        creates: "{{ docker_tls_dir }}/ca.pem"
+
+    - name: Generate Server Private Key
+      shell: openssl genrsa -out {{ docker_tls_dir }}/server-key.pem 4096
+      args:
+        creates: "{{ docker_tls_dir }}/server-key.pem"
+
+    - name: Generate Server CSR
+      shell: openssl req -subj "/CN={{ ansible_host }}" -sha256 -new -key {{ docker_tls_dir }}/server-key.pem -out {{ docker_tls_dir }}/server.csr
+      args:
+        creates: "{{ docker_tls_dir }}/server.csr"
+
+    - name: Generate extfile for Server Cert
+      copy:
+        dest: "{{ docker_tls_dir }}/extfile.cnf"
+        content: "subjectAltName = DNS:{{ ansible_host }},IP:{{ ansible_host }}\nextendedKeyUsage = serverAuth"
+
+    - name: Sign Server Certificate
+      shell: openssl x509 -req -days 365 -sha256 -in {{ docker_tls_dir }}/server.csr -CA {{ docker_tls_dir }}/ca.pem -CAkey {{ docker_tls_dir }}/ca-key.pem -CAcreateserial -out {{ docker_tls_dir }}/server-cert.pem -extfile {{ docker_tls_dir }}/extfile.cnf
+      args:
+        creates: "{{ docker_tls_dir }}/server-cert.pem"
+
+    - name: Configure Docker to use TLS
+      copy:
+        dest: /etc/docker/daemon.json
+        content: |
+          {
+            "hosts": ["fd://", "tcp://0.0.0.0:2376"],
+            "tls": true,
+            "tlscacert": "{{ docker_tls_dir }}/ca.pem",
+            "tlscert": "{{ docker_tls_dir }}/server-cert.pem",
+            "tlskey": "{{ docker_tls_dir }}/server-key.pem",
+            "tlsverify": true,
+            "dns": ["172.17.0.1"]
+          }
+      notify: Restart Docker
+
+    - name: Create Client Certs Directory
+      file:
+        path: "{{ client_cert_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Generate Client Private Key
+      shell: openssl genrsa -out {{ client_cert_dir }}/key.pem 4096
+      args:
+        creates: "{{ client_cert_dir }}/key.pem"
+
+    - name: Generate Client CSR
+      shell: openssl req -subj "/CN=client" -new -key {{ client_cert_dir }}/key.pem -out {{ client_cert_dir }}/client.csr
+      args:
+        creates: "{{ client_cert_dir }}/client.csr"
+
+    - name: Generate extfile for Client Cert
+      copy:
+        dest: "{{ client_cert_dir }}/extfile-client.cnf"
+        content: "extendedKeyUsage = clientAuth"
+
+    - name: Sign Client Certificate
+      shell: openssl x509 -req -days 365 -sha256 -in {{ client_cert_dir }}/client.csr -CA {{ docker_tls_dir }}/ca.pem -CAkey {{ docker_tls_dir }}/ca-key.pem -CAcreateserial -out {{ client_cert_dir }}/cert.pem -extfile {{ client_cert_dir }}/extfile-client.cnf
+      args:
+        creates: "{{ client_cert_dir }}/cert.pem"
+
+    - name: Copy CA cert to client dir for convenience
+      copy:
+        src: "{{ docker_tls_dir }}/ca.pem"
+        dest: "{{ client_cert_dir }}/ca.pem"
+        remote_src: yes
+        owner: ubuntu
+        group: ubuntu
+
+    - name: Set permissions for client keys
+      file:
+        path: "{{ item }}"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+      with_items:
+        - "{{ client_cert_dir }}/cert.pem"
+        - "{{ client_cert_dir }}/ca.pem"
+        
+    - name: Set permissions for client private key
+      file:
+        path: "{{ client_cert_dir }}/key.pem"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0600'
+
+    - name: Override systemd ExecStart to allow daemon.json config
+      file:
+        path: /etc/systemd/system/docker.service.d
+        state: directory
+
+    - name: Create systemd override file
+      copy:
+        dest: /etc/systemd/system/docker.service.d/override.conf
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=/usr/bin/dockerd
+      notify: Restart Docker
+
+    - name: Fetch Client Certificate
+      fetch:
+        src: "{{ client_cert_dir }}/cert.pem"
+        dest: "certs/{{ inventory_hostname }}/cert.pem"
+        flat: yes
+
+    - name: Fetch Client Key
+      fetch:
+        src: "{{ client_cert_dir }}/key.pem"
+        dest: "certs/{{ inventory_hostname }}/key.pem"
+        flat: yes
+
+    - name: Fetch CA Certificate
+      fetch:
+        src: "{{ client_cert_dir }}/ca.pem"
+        dest: "certs/{{ inventory_hostname }}/ca.pem"
+        flat: yes
+
+    - name: Create or Update Docker Context Locally
+      delegate_to: localhost
+      become: false
+      shell: >
+        docker context update {{ inventory_hostname }}
+        --docker "host=tcp://{{ ansible_host }}:2376,ca=certs/{{ inventory_hostname }}/ca.pem,cert=certs/{{ inventory_hostname }}/cert.pem,key=certs/{{ inventory_hostname }}/key.pem"
+        --description "Secure context for {{ inventory_hostname }}"
+        ||
+        docker context create {{ inventory_hostname }}
+        --docker "host=tcp://{{ ansible_host }}:2376,ca=certs/{{ inventory_hostname }}/ca.pem,cert=certs/{{ inventory_hostname }}/cert.pem,key=certs/{{ inventory_hostname }}/key.pem"
+        --description "Secure context for {{ inventory_hostname }}"
+
+
+    - name: Install python3-pip and docker python package
+      apt:
+        name: 
+          - python3-pip
+          - python3-docker
+          - python3-jsondiff
+          - python3-yaml
+        state: present
+        update_cache: yes
+      tags: install_deps  # Tag added for easier targeting if needed
+     
+  handlers:
+    - name: Restart systemd-resolved
+      systemd:
+        name: systemd-resolved
+        state: restarted
+
+    - name: Restart Docker
+      systemd:
+        name: docker
+        state: restarted
+        daemon_reload: yes
+
+- name: Initialize Docker Swarm Manager
+  hosts: node_a
+  become: true
+  tasks:
+    - name: Initialize Docker Swarm
+      community.docker.docker_swarm:
+        state: present
+        advertise_addr: "{{ ansible_default_ipv4.address }}"
+      register: swarm_info
+
+    - name: Create Overlay Network
+      community.docker.docker_network:
+        name: consul-net
+        driver: overlay
+        attachable: yes
+        state: present
+      ignore_errors: true
+
+    - name: Get Swarm Join Token
+      set_fact:
+        worker_join_token: "{{ swarm_info.swarm_facts.JoinTokens.Worker }}"
+        manager_ip: "{{ ansible_default_ipv4.address }}"
+
+- name: Join Swarm Workers
+  hosts: node_b
+  become: true
+  tasks:
+    - name: Join Docker Swarm
+      community.docker.docker_swarm:
+        state: join
+        join_token: "{{ hostvars['node-a']['worker_join_token'] }}"
+        remote_addrs: [ "{{ hostvars['node-a']['manager_ip'] }}:2377" ]
+        advertise_addr: "{{ ansible_default_ipv4.address }}"
+
+- name: Deploy Consul Stack
+  hosts: node_a
+  become: true
+  tasks:
+    - name: Install python3-pip and docker python package
+      apt:
+        name: 
+          - python3-pip
+          - python3-docker
+          - python3-jsondiff
+          - python3-yaml
+        state: present
+        update_cache: yes
+
+    - name: Remove existing Consul Stack (to clear incompatible ports)
+      command: docker stack rm consul
+      ignore_errors: true
+      changed_when: false
+
+    - name: Create directory for stack file
+      file:
+        path: /opt/consul
+        state: directory
+
+    - name: Copy Consul Stack file
+      copy:
+        src: docker-compose/consul-stack.yml
+        dest: /opt/consul/docker-stack.yml
+
+    - name: Deploy Swarm Stack
+      community.docker.docker_stack:
+        name: consul
+        compose:
+          - /opt/consul/docker-stack.yml
+        state: present
+
+# Deploy NGINX on Node A (Manager)
+- name: Deploy NGINX Test Service on Node A
+  hosts: node_a
+  become: true
+  tasks:
+    - name: Deploy nginx-test service to Swarm
+      community.docker.docker_swarm_service:
+        name: nginx-test
+        image: nginx:latest
+        networks:
+          - consul-net
+        placement:
+          constraints:
+            - node.role == manager
+        labels:
+          SERVICE_NAME: "nginx-test"
+          SERVICE_TAGS: "web"
+        container_labels:
+          SERVICE_NAME: "nginx-test"
+          SERVICE_TAGS: "web"
+        publish:
+          - published_port: 8080
+            target_port: 80
+            protocol: tcp
+            mode: host
+
+
+# Deploy BusyBox as a Service (Managing from Node A)
+- name: Deploy BusyBox Test Service on Node A
+  hosts: node_a
+  become: true
+  tasks:
+    - name: Deploy busybox-test service to Swarm
+      community.docker.docker_swarm_service:
+        name: busybox-test
+        image: busybox
+        command: sh -c "sleep infinity"
+        networks:
+          - consul-net
+        placement:
+          constraints:
+            - node.role == worker
+        replicas: 1
+        state: present
+
+# Test DNS and HTTP lookup from BusyBox node (Node B)
+- name: Validate Service Discovery from Node B
+  hosts: node_b
+  become: true
+  tasks:
+    - name: Get BusyBox Container ID
+      shell: docker ps -q --filter "label=com.docker.swarm.service.name=busybox-test" | head -n 1
+      register: busybox_container
+      changed_when: false
+      retries: 5
+      delay: 5
+      until: busybox_container.stdout != ""
+
+    - name: DNS Resolve Test
+      shell: docker exec {{ busybox_container.stdout }} nslookup nginx-test.service.consul
+      register: dns_result
+      changed_when: false
+
+    - debug:
+        msg: "DNS Resolve OK: {{ dns_result.stdout }}"
+
+    - name: HTTP access test
+      shell: docker exec {{ busybox_container.stdout }} wget -qO- http://nginx-test.service.consul:80
+      register: http_result
+      changed_when: false
+
+    - debug:
+        msg: "HTTP Test OK: {{ http_result.stdout | default('Response received') }}"
+
+

@@ -1,0 +1,73 @@
+version: "3.9"
+
+networks:
+  consul-net:
+    external: true
+
+services:
+  consul-server:
+    image: hashicorp/consul:1.21.3
+    command: >
+      consul agent
+      -server
+      -bootstrap-expect=1
+      -ui
+      -client=0.0.0.0
+      -data-dir=/consul/data
+      -bind='{{ GetInterfaceIP "eth0" }}'
+    networks:
+      - consul-net
+    ports:
+      - target: 8500
+        published: 8500
+        mode: host
+      - target: 8600
+        published: 8600
+        protocol: udp
+        mode: host
+      - target: 8600
+        published: 8600
+        protocol: tcp
+        mode: host
+    deploy:
+      placement:
+        constraints:
+          - node.role == manager
+
+  consul-agent:
+    image: hashicorp/consul:1.21.3
+    command: >
+      consul agent
+      -retry-join=consul-server
+      -client=0.0.0.0
+      -data-dir=/consul/data
+      -bind='{{ GetInterfaceIP "eth0" }}'
+    networks:
+      - consul-net
+    ports:
+      - target: 8500
+        published: 8500
+        mode: host
+      - target: 8600
+        published: 8600
+        protocol: udp
+        mode: host
+      - target: 8600
+        published: 8600
+        protocol: tcp
+        mode: host
+    deploy:
+      mode: global
+      placement:
+        constraints:
+          - node.role == worker
+  
+  registrator:
+    image: gliderlabs/registrator:master
+    command: -internal consul://consul-server:8500
+    volumes:
+      - /var/run/docker.sock:/tmp/docker.sock
+    networks:
+      - consul-net
+    deploy:
+      mode: global
